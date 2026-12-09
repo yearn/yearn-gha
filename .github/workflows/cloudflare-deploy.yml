@@ -350,6 +350,10 @@ jobs:
               console.error("::error::the default branch wrangler config gives the preview environment routes")
               process.exit(1)
             }
+            if (process.env.DEPLOY_ENV === "preview" && c.triggers && c.triggers.crons && c.triggers.crons.length) {
+              console.error("::error::the default branch wrangler config gives the preview environment crons; set env.preview.triggers.crons to []")
+              process.exit(1)
+            }
             console.log(rel(c.main), c.assets && c.assets.directory ? rel(c.assets.directory) : "-")')
           for p in "$main" "$assets"; do
             if [[ "$p" != - && ( "$p" == /* || "$p" == ..* ) ]]; then
@@ -401,8 +405,26 @@ jobs:
       # wrangler's secret commands append the environment to --name
       # (<name>-preview), while `wrangler deploy --env preview --name <name>`
       # deploys to <name>.
+      # The delete job only cancels deploys already queued, so a build that
+      # finishes after the pull request closed would recreate its preview.
+      - name: Check the pull request is still open
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          state=open
+          if [[ "$DEPLOY_ENV" == preview ]]; then
+            state=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state 2>/dev/null || echo open)
+          fi
+          if [[ "$state" != open ]]; then
+            echo "pull request #${PR_NUMBER} is closed; not recreating ${PREVIEW_NAME}"
+          fi
+          echo "open=$([[ "$state" == open ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Push worker runtime secrets to Cloudflare
-        if: inputs.sync-secrets
+        if: inputs.sync-secrets && steps.pr.outputs.open == 'true'
         working-directory: ${{ runner.temp }}/cloudflare-deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
@@ -435,6 +457,7 @@ jobs:
       # 404. Redeploying after a pause succeeds once the worker is visible.
       - name: Deploy to Cloudflare Workers
         id: deploy
+        if: steps.pr.outputs.open == 'true'
         working-directory: ${{ runner.temp }}/cloudflare-deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
