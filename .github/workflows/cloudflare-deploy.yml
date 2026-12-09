@@ -288,6 +288,7 @@ jobs:
       id-token: write
     outputs:
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
+      pr-open: ${{ steps.pr.outputs.open }}
     steps:
       - name: Checkout wrangler config from the default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -498,7 +499,7 @@ jobs:
   comment:
     name: Comment preview URL
     needs: deploy
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && needs.deploy.outputs.pr-open == 'true'
     runs-on: ubuntu-latest
     cache-mode: none
     permissions:
