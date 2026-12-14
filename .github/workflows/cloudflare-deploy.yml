@@ -288,7 +288,6 @@ jobs:
       id-token: write
     outputs:
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
-      pr-open: ${{ steps.pr.outputs.open }}
     steps:
       - name: Checkout wrangler config from the default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -485,6 +484,8 @@ jobs:
             if wrangler "${args[@]}"; then
               url=$(jq -rs '[.[] | select(.type == "deploy") | .targets[]?] | map(select(test("^https://"))) | first // empty' "$WRANGLER_OUTPUT_FILE_PATH")
               echo "deployment-url=${url}" >> "$GITHUB_OUTPUT"
+              mkdir -p "$RUNNER_TEMP/preview-url"
+              printf '%s' "$url" > "$RUNNER_TEMP/preview-url/url"
               exit 0
             fi
             if [[ $attempt -lt 4 ]]; then
@@ -494,29 +495,51 @@ jobs:
           done
           exit 1
 
+      # GitHub drops a job output that contains any masked value, and Doppler
+      # masks every app config value, so a config holding `true` or `dev`
+      # blanks the URL. An artifact carries it to the comment job unmasked.
+      - name: Upload preview URL
+        if: env.DEPLOY_ENV == 'preview' && steps.deploy.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudflare-preview-url-${{ inputs.project }}
+          path: ${{ runner.temp }}/preview-url/url
+          if-no-files-found: error
+          retention-days: 1
+
   # Separate job so the token that can write to the pull request never shares
   # a runner with pull request code or the deploy credentials.
   comment:
     name: Comment preview URL
     needs: deploy
-    if: github.event_name == 'pull_request' && github.event.action != 'closed' && needs.deploy.outputs.pr-open == 'true'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && needs.deploy.result == 'success'
     runs-on: ubuntu-latest
     cache-mode: none
     permissions:
       pull-requests: write
     steps:
+      # Absent when the deploy step was skipped because the pull request closed.
+      - name: Download preview URL
+        id: url
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloudflare-preview-url-${{ inputs.project }}
+          path: ${{ runner.temp }}/preview-url
+
       # One comment per project, updated in place, so a multi-project caller
       # shows every preview URL.
       - name: Upsert preview comment
+        if: steps.url.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PROJECT: ${{ inputs.project }}
-          DEPLOYMENT_URL: ${{ needs.deploy.outputs.deployment-url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          DEPLOYMENT_URL=$(cat "$RUNNER_TEMP/preview-url/url")
           marker="<!-- cloudflare-preview:${PROJECT} -->"
           body=$(printf '%s\nCloudflare preview for `%s`: %s\n\nCommit %s' \
             "$marker" "$PROJECT" "${DEPLOYMENT_URL:-no URL returned by wrangler, see the deploy job}" "$HEAD_SHA")
