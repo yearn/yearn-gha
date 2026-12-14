@@ -265,3 +265,12 @@ A caller pinned to a SHA from before previews keeps working unchanged. When its 
 - [Create account-owned API tokens](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/create/)
 - Repo implementation: `yearn/yearn-gha` — `.github/workflows/cloudflare-deploy.yml`
 - Sibling guide: `specs/doppler-vercel.md`
+
+## `cloudflare-deploy-cf.yml`: cf CLI variant
+
+Same inputs, Doppler configs, identities model, preview naming, comment and delete jobs as `cloudflare-deploy.yml`, for apps configured by `cloudflare.config.ts` (vinext, `@cloudflare/vite-plugin` 2, `cf build`) instead of a wrangler config.
+
+- `build` runs the app's `build:cloudflare` (or `build-command`) and stages the Build Output in `.cloudflare/output`. Builds that write no `workers/default` fail.
+- `config` (previews only) checks out the default branch, installs it, and resolves its `cloudflare.config.ts` with mode `preview`. It runs default-branch code and holds no credential.
+- `deploy` installs the pinned `cf`, and for a preview rewrites the Build Output's `worker.config.json`: name `<project>-pr-<number>`, bindings from the default branch's config, no triggers, no domains, `workersDev: true`. Production deploys the default-branch build as built. Doppler app config goes up with the version through `cf deploy --prebuilt --secrets-file` (which also creates a new preview worker), with `--no-provision`.
+- Identities bind `job_workflow_ref` to `yearn/yearn-gha/.github/workflows/cloudflare-deploy-cf.yml@<sha>`; a caller moving from `cloudflare-deploy.yml` adds that value to all four identities.
