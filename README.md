@@ -1,27 +1,24 @@
 # Deploy workflows
 
-Reusable GitHub workflows for deploying to Vercel, Cloudflare Workers and
-Render with credentials resolved from Doppler via OIDC. No static secrets
+Reusable GitHub workflows for deploying to Vercel and Cloudflare Workers
+with credentials resolved from Doppler via OIDC. No static secrets
 live in GitHub.
 
-All three workflows share the same skeleton: authenticate to Doppler as a
+Both workflows share the same skeleton: authenticate to Doppler as a
 service-account identity using the GitHub Actions OIDC token, fetch the
 deploy credentials, and deploy. The Cloudflare workflow also fetches the
 app's Doppler config, builds the app when asked to, and pushes the runtime
-secrets with `wrangler secret bulk` before deploy; Render runtime secrets
-come from Doppler's Render sync integration, so the Render workflow only
-triggers the deploy. The deploy environment is derived from the triggering
-event, never passed by the caller. Vercel and Cloudflare Workers deploy
+secrets with `wrangler secret bulk` before deploy. The deploy environment is
+derived from the triggering event, never passed by the caller. Both deploy
 previews for pull requests and production for a `push` to the caller
-repository's default branch; Render deploys production only. Unsupported
-events (`workflow_dispatch`, `schedule`, non-default-branch pushes, fork pull
-requests) are rejected before credentials are loaded.
+repository's default branch. Unsupported events (`workflow_dispatch`,
+`schedule`, non-default-branch pushes, fork pull requests) are rejected before
+credentials are loaded.
 
 | Workflow | Guide |
 | -------- | ----- |
 | `.github/workflows/vercel-deploy.yml` | `specs/doppler-vercel.md` |
 | `.github/workflows/cloudflare-deploy.yml` | `specs/doppler-cloudflare.md` |
-| `.github/workflows/render-deploy.yml` | `specs/doppler-render.md` |
 
 ## Vercel deploy
 
@@ -375,95 +372,6 @@ reusable workflow sets it on the deploy job.
    `build-identity-id` and always pass the Doppler project as `project`. Use
    `sync-secrets: false` for a Worker with no runtime secrets.
 
-## Render deploy
-
-The workflow fetches `RENDER_API_KEY` as a step output from the
-`render-deploy-configs` config of the shared `webops-shared-prod` project,
-fetches `RENDER_SERVICE_ID` from `<project>` / `deploy-configs`, triggers
-a deploy of the pushed commit (`POST /v1/services/{id}/deploys` with
-`commitId`), and polls the deploy until it is `live`. Any other terminal
-status fails the run.
-
-There is no checkout and no install: Render clones and builds the commit, so
-no repository code or dependency runs on the runner. The only code holding
-the key is the pinned fetch action, `jq` and `curl`.
-
-Production only. The only supported trigger is a push to the caller
-repository's default branch; everything else is rejected before Doppler
-authentication. The caller's Render service must have `autoDeploy: false`
-(in `render.yaml`): with autodeploy on, Render would deploy the push a second
-time by itself.
-
-Runtime secrets are not handled here: Doppler's Render sync integration
-pushes `<project>` / `prd` to the service's env vars. A sync change takes
-effect on the next deploy. See `specs/doppler-render.md`.
-
-### Usage
-
-```yaml
-name: Deploy ingest to Render
-
-on:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-  id-token: write
-
-cache-mode: none
-
-jobs:
-  ingest:
-    uses: yearn/yearn-gha/.github/workflows/render-deploy.yml@<approved-sha> # pin to the approved full commit SHA
-    with:
-      project: kong-ingest
-      identity-id: ${{ vars.DOPPLER_RENDER_IDENTITY_ID }}
-```
-
-Deploys are serialized by the reusable workflow itself (one job-level
-concurrency group per caller repository, without cancellation), so callers
-need no concurrency block.
-
-Callers grant only `contents: read` and `id-token: write`. Configure
-`DOPPLER_RENDER_IDENTITY_ID` as an Actions repository variable in each
-caller. The name differs from the Vercel/Cloudflare variable on purpose: a
-repository can call both `vercel-deploy.yml` and `render-deploy.yml`
-(`yearn/kong` does), and each identity is bound to its own
-`job_workflow_ref`.
-
-### Inputs
-
-| Name          | Required | Default | Description                                                          |
-| ------------- | -------- | ------- | -------------------------------------------------------------------- |
-| `project`     | yes      | —       | Doppler project holding `RENDER_SERVICE_ID` in `deploy-configs`. |
-| `identity-id` | yes      | —       | Production Doppler service-account identity; loads the shared `render-deploy-configs` and `<project>` / `deploy-configs`. |
-
-### Outputs
-
-| Name        | Description                          |
-| ----------- | ------------------------------------ |
-| `deploy-id` | Render deploy ID that went live.     |
-
-### Doppler setup
-
-1. In `webops-shared-prod`, create the `render-deploy-configs` config with
-   `RENDER_API_KEY` (visibility Masked). Create the key from a dedicated
-   Render deploy user whose only workspace is the fleet's. Keep ONLY that
-   value there — every value in the config is fetched onto the runner.
-2. Create one project per Render service with `deploy-configs`
-   (`RENDER_SERVICE_ID`) and `prd` (runtime secrets). Connect `prd` to the
-   service with Doppler's Render sync integration.
-3. Create one production identity per repository, as in the Cloudflare
-   production setup: subject `repo:<org>/<repo>:ref:refs/heads/<default>`,
-   claims `event_name: push`, `ref: refs/heads/<default>`, and
-   `job_workflow_ref: yearn/yearn-gha/.github/workflows/render-deploy.yml@<approved-sha>`,
-   with read access to `webops-shared-prod` / `render-deploy-configs` and
-   `<project>` / `deploy-configs`.
-4. Pass the identity ID as `identity-id` and the Doppler project as
-   `project` in the caller. After the first green run, set
-   `autoDeploy: false` on the service in `render.yaml`.
-
 # Claude code review
 
 Reusable GitHub workflow (`.github/workflows/claude-code-review.yml`) that runs
@@ -570,177 +478,7 @@ and SHA pin. The reusable workflow checks the event, the `/review` or
 `/review-workflow` command, the commenter's access, and the PR origin,
 and fails closed.
 
-
-## Vyper CI
-
-Reusable Vyper compile/test workflow modeled on
-`yearn/yearn-vesting-escrow` `.github/workflows/test.yaml` (`setup-uv`, pinned
-Python, `uv sync --locked`, compile, optional pytest).
-
-The **Vyper compiler pin lives in the caller** (`pyproject` / `uv.lock`).
-Slither and Aderyn do not cover `.vy`.
-
-### Usage
-
-```yaml
-jobs:
-  contracts:
-    uses: yearn/yearn-gha/.github/workflows/vyper-ci.yml@<approved-sha> # pin to the approved full commit SHA
-    with:
-      compile-command: uv run --locked vesting-escrow-compile
-      test-command: uv run --locked pytest
-```
-
-See `examples/vyper-ci.yml` and `specs/vyper-ci.md`.
-
-## Slither analysis
-
-Reusable Solidity static analysis via `crytic/slither-action`, modeled on
-`yearn/yBOLD` `.github/workflows/slither.yml` (`fail-on: medium`, Foundry
-install, recursive submodules). Does **not** copy
-`yearn/yearn-vaults-v3` `.github/workflows/slither.yaml` (`continue-on-error`,
-old action pin).
-
-Vendored `lib/` is excluded by default (`filter-paths` input; set empty to
-disable). The job requests `contents: read` only and holds no secrets. Slither
-does not cover Vyper.
-
-### Usage
-
-```yaml
-name: Slither
-
-on:
-  push:
-    branches: [master, main]
-  pull_request:
-
-concurrency:
-  group: slither-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
-jobs:
-  analyze:
-    uses: yearn/yearn-gha/.github/workflows/slither.yml@<approved-sha> # pin to the approved full commit SHA
-```
-
-### Inputs
-
-| Name | Required | Default | Description |
-| ---- | -------- | ------- | ----------- |
-| `target` | no | `.` | Project path for Slither. |
-| `fail-on` | no | `medium` | Severity floor that fails the job. |
-| `filter-paths` | no | `lib/` | `--filter-paths` value; empty disables. |
-| `slither-args` | no | `""` | Extra Slither CLI args. |
-| `slither-config` | no | `""` | Optional Slither config path. |
-| `install-foundry` | no | `true` | Install Foundry before Slither. |
-| `foundry-version` | no | `stable` | Foundry version channel. |
-| `submodules` | no | `recursive` | Checkout submodule mode. |
-
-See `examples/slither.yml` and `specs/slither.md`.
-
-## Aderyn analysis
-
-Reusable Solidity static analysis via a **pinned** Cyfrin/aderyn CLI release
-(tag + SHA-256 of the linux x86_64 tarball). Complements Slither; does not
-cover Vyper.
-
-Not using `Cyfrin/aderyn-ci` — that action runs `npm install -g @cyfrin/aderyn@0.6`
-(floating minor + npm lifecycle scripts), which this repo's pin rules reject.
-
-Default `fail-on: high`. Vendored `lib` excluded by default (`path-excludes`).
-
-### Usage
-
-```yaml
-jobs:
-  analyze:
-    uses: yearn/yearn-gha/.github/workflows/aderyn.yml@<approved-sha> # pin to the approved full commit SHA
-```
-
-See `examples/aderyn.yml` and `specs/aderyn.md`.
-
-## Python CI
-
-Reusable Python CI modeled on `yearn/monitoring` `.github/workflows/ci.yml`:
-`ruff check`, `ruff format --check`, `ty check`, `uv audit`, and `pytest`, as
-three jobs (`test` / `lint` / `audit`).
-
-### Usage
-
-```yaml
-jobs:
-  ci:
-    uses: yearn/yearn-gha/.github/workflows/python-ci.yml@<approved-sha> # pin to the approved full commit SHA
-```
-
-See `examples/python-ci.yml` and `specs/python-ci.md`.
-
 See `examples/` for the current Katana APR, yvUSD APR, fapy-hook (Vercel),
 rpc-read-proxy, cloudflare-site and cloudflare-monorepo (Cloudflare
-Workers), kong-ingest (Render) and claude-code-review shapes. See `specs/doppler-vercel.md`,
-`specs/doppler-cloudflare.md`, `specs/doppler-render.md` and
-`specs/claude-code-review.md` for the full operating guides.
-
-# PR checks
-
-Reusable GitHub workflow that runs lint, format, typecheck and test on pull
-requests. It handles no secrets and requests no OIDC token.
-
-The workflow installs with bun, caching bun's global module store between runs, and reads the caller repository's
-`package.json` to decide which checks exist. A check whose script is absent
-reports "skipped" instead of failing the job, so a repository that defines
-only `lint` still gets a green run. Adding a `typecheck` script is what turns
-the typecheck step on.
-
-Because the job executes pull-request code, it runs with `contents: read`
-only, checks out with `persist-credentials: false`, and pins both the actions
-and the bun version. Never pass secrets to it.
-
-There is no `build` check: the Vercel deploy workflow above already builds every pull
-request on Vercel, and `next build` typechecks.
-
-Full design: `specs/pr-checks.md`.
-
-## Usage
-
-```yaml
-name: PR checks
-
-on: pull_request
-
-concurrency:
-  group: pr-checks-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
-
-jobs:
-  checks:
-    uses: yearn/yearn-gha/.github/workflows/pr-checks.yml@<approved-sha> # pin to the approved full commit SHA
-```
-
-## Inputs
-
-| Name | Required | Default | Description |
-| ---- | -------- | ------- | ----------- |
-| `bun-version` | no | `1.4.4` | Bun release installed by `oven-sh/setup-bun`. |
-
-No outputs. No secrets.
-
-## Checks
-
-| Step | Script names | Behaviour when absent |
-| ---- | ------------ | --------------------- |
-| Lint | `lint` | skipped |
-| Format | `format:check` | skipped |
-| Typecheck | `typecheck`, `type-check` | skipped |
-| Test | `test` | skipped |
-
-There is no `format` fallback. A conventional `format` script rewrites files
-and exits 0 whatever the input looked like, so the check could only fail on a
-formatter crash.
+Workers) and claude-code-review shapes. See `specs/doppler-vercel.md`,
+`specs/doppler-cloudflare.md` and `specs/claude-code-review.md` for the full operating guides.
