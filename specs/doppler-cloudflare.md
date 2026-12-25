@@ -8,7 +8,7 @@
 
 GitHub Actions builds the worker on the runner and deploys it with wrangler. GitHub Actions authenticates to Doppler with OIDC, so GitHub stores no long-lived Doppler credential. The runner receives an event-specific Cloudflare deploy credential and the app's Doppler config. It pushes the runtime secrets to Cloudflare with `wrangler secret bulk`, then runs `wrangler deploy` (see "Application secrets" below).
 
-**Pull requests deploy previews; a push to the default branch deploys production.** This is the Vercel event model. The deploy environment is derived from the event, never passed by the caller. Fork pull requests and every other event (`pull_request_target`, `workflow_dispatch`, `schedule`, non-default-branch pushes) are rejected before Doppler authentication.
+**Pull requests deploy previews; a push to the default branch, or a manual dispatch on it, deploys production.** This is the Vercel event model plus `workflow_dispatch`. The deploy environment is derived from the event, never passed by the caller. Fork pull requests and every other event (`pull_request_target`, `schedule`, pushes to or dispatches on another branch) are rejected before Doppler authentication.
 
 **Previews deploy to a separate Cloudflare account.** A preview build runs pull request code on the runner, in a job that can mint the OIDC token, so pull request code can read whatever the preview identity can read. Cloudflare supports resource-scoped tokens for an existing Worker, but these previews create and delete dynamically named Workers, which requires `Admin` at the Workers-product scope. There is no fixed Worker resource to scope before the PR exists. A preview token for the production account could therefore create, replace, or delete production Workers. The preview account holds no zones and no production workers, so its token can do none of those things in production. See "Previews" below.
 
@@ -114,7 +114,7 @@ Not eliminated:
 
 - A small caller workflow in each repository invokes the SHA-pinned reusable workflow in `yearn/yearn-gha`.
 - A pull request deploys a preview worker; a push to the caller repository's default branch runs the production `wrangler deploy`. Everything else is rejected before Doppler authentication.
-- `build` job: asserts the caller ships `bun.lock` or `bun.lockb` (in `working-directory`, else the repository root), installs with `bun install --frozen-lockfile`, fetches the app config with the build identity and runs the app's build if there is one, bundles the worker with the app's wrangler (`wrangler deploy --dry-run --outdir`), and uploads the assets directory and bundle.
+- `build` job: asserts the caller ships `bun.lock`, `bun.lockb` or `package-lock.json` (in `working-directory`, else the repository root; bun wins), installs with `bun install --frozen-lockfile` or `npm ci` (at the npm version in `packageManager`, when set), on Node 22 or the version in `node-version-file`, fetches the app config with the build identity and runs the app's build if there is one, bundles the worker with the app's wrangler (`wrangler deploy --dry-run --outdir`), and uploads the assets directory and bundle.
 - `deploy` job (`cloudflare-preview` / `cloudflare-production` environment): checks out only the wrangler config from the default branch, downloads the artifact, installs `wrangler@WRANGLER_VERSION`, fetches the app config (with `sync-secrets`) and `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` with the deploy identity, pushes secrets with `wrangler secret bulk`, and runs `wrangler deploy <bundle> --no-bundle`. A first deploy that reads the new worker back as missing (10007) is retried up to three times, a minute apart.
 - Post-deploy verification (smoke tests) stays in the caller as a `needs: deploy` job — the reusable workflow is deploy-only.
 - Output: `deployment-url` — the production or preview URL parsed by the action. It is empty for a worker with no `workers.dev` subdomain or route, and is only the first target for a multi-route worker.
@@ -159,7 +159,8 @@ Do not set `environment:` on the caller job. It changes the OIDC subject to `rep
 | `sync-secrets` | no | `true` | Whether the worker has runtime secrets to push. `false` skips the push; without a build it also skips the config fetch. |
 | `build-command` | no | — | Fallback build command for an app whose `package.json` has no `build:cloudflare` script; ignored when the script exists. Runs in `working-directory` with the Doppler config as its environment. |
 | `working-directory` | no | `.` | Directory holding the wrangler config. |
-| `identity-id` | yes | — | Doppler service-account identity for the event: preview for a pull request, production for a push to the default branch. |
+| `identity-id` | yes | — | Doppler service-account identity for the event: preview for a pull request, production for the default branch. |
+| `node-version-file` | no | — | File naming the Node version for the build job (e.g. `.nvmrc`), relative to the repository root. Empty builds on Node 22. |
 
 Output: `deployment-url` (production or preview URL).
 
@@ -172,7 +173,6 @@ Output: `deployment-url` (production or preview URL).
 - **Cloudflare Pages.** The fleet's Cloudflare footprint is Workers; Cloudflare's own direction folds Pages into Workers (static assets on Workers). Doppler's managed Pages sync does not apply to Workers projects.
 - **One account-wide production token.** Cloudflare supports `Editor` scoped to an existing individual Worker. A shared product-scoped token would let a compromise in one main-branch deploy alter every production Worker, so production tokens are per Worker. This does not solve preview creation and cleanup, which require Workers-product `Admin` because the Worker names do not exist before each PR.
 - **One token per preview Worker or a name-prefix token.** Cloudflare cannot scope a token to a Worker that does not exist yet or to a future name prefix. A single Workers-product `Admin` token is therefore used only in an account that contains previews and no production resource.
-- **`workflow_dispatch` manual deploys.** Same rationale as Vercel: broadens deployment authority and bypasses the event gate. Add a separately reviewed, approval-gated manual path only if an operational need emerges.
 - **Out-of-band operator sync (previous design).** An operator ran the DIY `wrangler secret bulk` flow by hand with a config-scoped Doppler token. Doppler and the worker drifted between manual runs, and a deploy gave no guarantee that the worker had the current secrets. Superseded by the in-workflow sync.
 - **`wrangler deploy --secrets-file`.** Atomic with the deploy, so it closes the secrets-before-code window. It requires writing the secrets to a file on disk in the deploy step. Revisit with the workflow's `WRANGLER_VERSION`.
 
@@ -218,7 +218,7 @@ Each identity uses:
 - Provider: GitHub (`https://token.actions.githubusercontent.com`)
 - Audience matching the action's token (verify against a real token; usually `https://github.com/<org>`)
 - Subject as in the table (or the immutable-format equivalent)
-- Exact additional claims. Production deploy and build: `event_name=push`, `ref=refs/heads/<default-branch>`. Preview deploy and build: `event_name=pull_request`. All: `job_workflow_ref=yearn/yearn-gha/.github/workflows/cloudflare-deploy.yml@<approved-sha>`
+- Exact additional claims. Production deploy and build: `event_name=push`, `ref=refs/heads/<default-branch>`. A caller with a `workflow_dispatch` trigger leaves `event_name` off these two; the subject, `ref` and `job_workflow_ref` claims still keep pull requests and other branches out. Preview deploy and build: `event_name=pull_request`. All: `job_workflow_ref=yearn/yearn-gha/.github/workflows/cloudflare-deploy.yml@<approved-sha>`
 - No wildcards on claims.
 
 The `job_workflow_ref` condition is mandatory — without it, any workflow in the repository with `id-token: write` can request the identity. Bind it to the same full commit SHA callers pin in `uses:`; update caller pins and identity claims together in a reviewed rollout. All four share one `job_workflow_ref`; the subject and `event_name` claims, and the separate service accounts, are what keep a pull request away from the deploy credentials.
@@ -231,6 +231,7 @@ Same as the Vercel guide (`specs/doppler-vercel.md` — branch protection, no `p
 - Callers grant `contents: read`, `id-token: write` and `pull-requests: write`. Only the `comment` job uses the last one.
 - Pin bun, node and the deploy-side wrangler in the reusable workflow (`1.4.4`, `22` and `WRANGLER_VERSION` today); the app's own wrangler only bundles in the build job. Upgrade through a reviewed change.
 - Review lockfile diffs: dependency code runs in the build job, which reaches the app config but no deploy token.
+- A `workflow_dispatch` trigger lets anyone with write access redeploy the default branch. Set required reviewers on `cloudflare-production` before adding it.
 - A person who can land code on the default branch can deploy the worker. Default-branch protection is the production authorization boundary. A person who can push a branch and open a pull request can deploy a preview only in the isolated preview account.
 
 ## Cloudflare controls
@@ -247,7 +248,7 @@ Same as the Vercel guide (`specs/doppler-vercel.md` — branch protection, no `p
 2. Create the production service account and identity. Bind subject, audience, `event_name`, `ref`, and `job_workflow_ref` to the pinned workflow SHA. Grant read only on `<project>` / `cloudflare-deploy-configs` and `<project>` / `prd`.
 3. Create the preview service account and identity (subject `repo:<org>/<repo>:pull_request`, `event_name=pull_request`, the same `job_workflow_ref`). Grant read only on `webops-shared-prod` / `cloudflare-preview-deploy-configs` and `<project>` / `preview`.
 4. Create the worker's Doppler project and populate `prd` (and `preview`). Before the first production run, diff the Doppler key set against `wrangler secret list` on the live worker: the sync adds and overwrites keys but deletes none.
-5. Confirm the repository has a bun lockfile and a pinned wrangler devDependency; migrate off npm/yarn first if not. For previews, add the `preview` environment to the wrangler config. Then add the caller shape above, pass `project`, pin the reusable SHA, set the identity variables, and remove any `CLOUDFLARE_*` GitHub secrets. Carry any post-deploy step from an old workflow (e.g. `bun run smoke`) into a `needs: deploy` job in the caller — the reusable workflow runs nothing after `wrangler deploy`.
+5. Confirm the repository has a bun or npm lockfile and a pinned wrangler devDependency; migrate off yarn/pnpm first if not. For previews, add the `preview` environment to the wrangler config. Then add the caller shape above, pass `project`, pin the reusable SHA, set the identity variables, and remove any `CLOUDFLARE_*` GitHub secrets. Carry any post-deploy step from an old workflow (e.g. `bun run smoke`) into a `needs: deploy` job in the caller — the reusable workflow runs nothing after `wrangler deploy`.
 6. Confirm a push to the default branch deploys production, a pull request gets a preview URL comment, closing it deletes the preview worker, and a run on any other event fails at the event check without touching Doppler.
 
 A caller pinned to a SHA from before previews keeps working unchanged. When its pin moves to a SHA with previews, add `pull-requests: write` to its permissions in the same change; `bump-gha-consumers` does. Without it GitHub is expected to reject the run at startup — confirm that on the first bumped caller.

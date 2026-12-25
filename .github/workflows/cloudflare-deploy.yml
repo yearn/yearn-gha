@@ -55,6 +55,13 @@ on:
         required: false
         default: ""
         type: string
+      node-version-file:
+        description: >-
+          File naming the Node version for the build job (e.g. .nvmrc),
+          relative to the repository root. Empty builds on Node 22.
+        required: false
+        default: ""
+        type: string
     outputs:
       deployment-url:
         description: Production or preview URL returned by wrangler.
@@ -103,17 +110,17 @@ jobs:
           echo "::error::pull requests from forks cannot deploy (no OIDC token is issued)" >&2
           exit 1
 
-      # Production requires a push to the caller's default branch. Enforce it
-      # here so pull_request_target, workflow_dispatch, schedule, and
-      # non-default-branch pushes can never reach Doppler or wrangler deploy.
+      # Production requires a push to the caller's default branch, or a manual
+      # dispatch on it. Enforce it here so pull_request_target, schedule, and
+      # any other branch can never reach Doppler or wrangler deploy.
       - name: Reject non-default-branch production deploys
-        if: env.DEPLOY_ENV == 'production' && (github.event_name != 'push' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch))
+        if: env.DEPLOY_ENV == 'production' && ((github.event_name != 'push' && github.event_name != 'workflow_dispatch') || github.ref != format('refs/heads/{0}', github.event.repository.default_branch))
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
         run: |
-          printf '::error::production deploys are only allowed for a push to the default branch (%s); got %s on %s\n' \
+          printf '::error::production deploys are only allowed for a push to or a manual dispatch on the default branch (%s); got %s on %s\n' \
             "$DEFAULT_BRANCH" "$EVENT_NAME" "$REF" >&2
           exit 1
 
@@ -154,29 +161,51 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: ${{ inputs.node-version-file == '' && '22' || '' }}
+          node-version-file: ${{ inputs.node-version-file }}
           package-manager-cache: false
 
-      # Without a lockfile bun resolves every dependency fresh from the
-      # registry. A standalone package keeps its lockfile in
-      # working-directory; a workspace keeps it at the repository root.
-      - name: Assert caller ships a bun lockfile
+      # Without a lockfile every dependency resolves fresh from the registry.
+      # A standalone package keeps its lockfile in working-directory; a
+      # workspace keeps it at the repository root. bun wins over npm.
+      - name: Assert caller ships a lockfile
         id: lockfile
         env:
           WORKING_DIRECTORY: ${{ inputs.working-directory }}
         run: |
           for dir in "$WORKING_DIRECTORY" .; do
             if [[ -f "$dir/bun.lock" || -f "$dir/bun.lockb" ]]; then
-              echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+              printf 'dir=%s\nmanager=bun\n' "$dir" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           done
-          echo "::error::caller repository must ship bun.lock or bun.lockb in working-directory or at the repository root" >&2
+          for dir in "$WORKING_DIRECTORY" .; do
+            if [[ -f "$dir/package-lock.json" ]]; then
+              printf 'dir=%s\nmanager=npm\n' "$dir" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::caller repository must ship bun.lock, bun.lockb or package-lock.json in working-directory or at the repository root" >&2
           exit 1
 
       - name: Install dependencies
         working-directory: ${{ steps.lockfile.outputs.dir }}
-        run: bun install --frozen-lockfile
+        env:
+          MANAGER: ${{ steps.lockfile.outputs.manager }}
+        run: |
+          set -euo pipefail
+          if [[ "$MANAGER" == bun ]]; then
+            bun install --frozen-lockfile
+            exit 0
+          fi
+          # npm majors disagree on whether a lockfile is in sync, so use the
+          # version the repository pins over the one bundled with Node.
+          pinned=$(jq -r '.packageManager // ""' package.json)
+          if [[ "$pinned" =~ ^npm@[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            npx --yes "${BASH_REMATCH[0]}" ci
+          else
+            npm ci
+          fi
 
       - name: Require a build identity
         if: (steps.build-script.outputs.found == 'true' || inputs.build-command != '') && inputs.build-identity-id == ''

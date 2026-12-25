@@ -11,9 +11,10 @@ app's Doppler config, builds the app when asked to, and pushes the runtime
 secrets with `wrangler secret bulk` before deploy. The deploy environment is
 derived from the triggering event, never passed by the caller. Both deploy
 previews for pull requests and production for a `push` to the caller
-repository's default branch. Unsupported events (`workflow_dispatch`,
-`schedule`, non-default-branch pushes, fork pull requests) are rejected before
-credentials are loaded.
+repository's default branch. Unsupported events (`schedule`,
+non-default-branch pushes, fork pull requests) are rejected before credentials
+are loaded. `cloudflare-deploy.yml` also accepts a `workflow_dispatch` on the
+default branch; the other workflows reject it.
 
 | Workflow | Guide |
 | -------- | ----- |
@@ -190,16 +191,22 @@ The environment changes the deploy job's OIDC subject to
 subject, so pull request code can reach `<project>` / `preview` and nothing
 else. GitHub creates both environments on first use.
 
-Callers must ship a bun lockfile and a wrangler devDependency (used for the
-build-side bundle only). The lockfile is looked up in `working-directory`
-first, then at the repository root. The workflow is deploy-only: run smoke
+Callers must ship a bun or npm lockfile and a wrangler devDependency (used for
+the build-side bundle only). The lockfile is looked up in `working-directory`
+first, then at the repository root; a bun lockfile wins over
+`package-lock.json`. An npm caller installs with `npm ci`, using the npm version
+in its `packageManager` field when set. The workflow is deploy-only: run smoke
 tests in a `needs: deploy` job in the caller (see
 `examples/rpc-read-proxy/deploy.yml`).
 
 Pull requests deploy previews; a push to the caller repository's default
-branch deploys production. Fork pull requests, `workflow_dispatch`,
-`schedule`, and non-default-branch pushes are rejected before Doppler
-authentication.
+branch, or a `workflow_dispatch` on it, deploys production. Fork pull requests,
+`schedule`, and any other branch are rejected before Doppler authentication.
+
+To allow manual deploys, add `workflow_dispatch:` to the caller's triggers and
+leave the `event_name` claim off its two production identities. Anyone with
+write access to the repository can start one, so set required reviewers on the
+`cloudflare-production` environment.
 
 A preview is its own worker, `<project>-pr-<number>`, deployed with
 `wrangler deploy --env preview --name <project>-pr-<number>` and redeployed
@@ -320,6 +327,7 @@ reusable workflow sets it on the deploy job.
 | `working-directory` | no | `.`     | Directory holding the wrangler config, relative to the repository root. |
 | `identity-id` | yes      | —       | Doppler identity for the deploy job (`cloudflare-preview` / `cloudflare-production` environment subject). Reads the deploy config and, with `sync-secrets`, the app config. |
 | `build-identity-id` | when the app builds | — | Doppler identity for the build job (`pull_request` or default-branch subject). Reads only the event's app config. |
+| `node-version-file` | no | —     | File naming the Node version for the build job (e.g. `.nvmrc`), relative to the repository root. Empty builds on Node 22. |
 
 ### Outputs
 
