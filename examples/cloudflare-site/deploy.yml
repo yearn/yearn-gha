@@ -3,8 +3,8 @@
 # The site has no runtime: every value it uses is inlined by the build, so
 # sync-secrets is false and nothing is pushed to Cloudflare. `project` stays,
 # because the build reads its environment from <project>/prd (push) or
-# <project>/preview (pull request), and because it names the preview worker
-# <project>-pr-<number>.
+# <project>/preview (pull request), and because it names the preview Worker
+# <project>-preview.
 #
 # build-command is the fallback for a repository whose package.json has no
 # build:cloudflare script; with that script the line can go.
@@ -15,7 +15,7 @@
 name: Deploy to Cloudflare Workers
 
 on:
-  # `closed` is what deletes the preview worker.
+  # `closed` is what deletes the preview.
   pull_request:
     types: [opened, synchronize, reopened, closed]
   push:

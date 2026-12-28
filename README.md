@@ -208,12 +208,14 @@ leave the `event_name` claim off its two production identities. Anyone with
 write access to the repository can start one, so set required reviewers on the
 `cloudflare-production` environment.
 
-A preview is its own worker, `<project>-pr-<number>`, deployed with
-`wrangler deploy --env preview --name <project>-pr-<number>` and redeployed
-on every push to the pull request. A `comment` job posts the preview URL on
-the pull request, and closing the pull request deletes the worker. The
-wrangler config on the default branch must define a `preview` environment
-without routes; the deploy job fails if it has any:
+A preview is a [Worker Preview](https://developers.cloudflare.com/workers/previews/)
+named `pr-<number>` of the `<project>-preview` Worker, deployed with
+`wrangler preview` and redeployed on every push to the pull request. It is
+served at `https://pr-<number>-<project>-preview.<subdomain>.workers.dev`. A
+`comment` job posts that URL on the pull request, and closing the pull request
+deletes the preview. The wrangler config on the default branch must define a
+`preview` environment without routes; the deploy job writes it out as the
+`previews` block wrangler reads, and fails if it has any route:
 
 ```jsonc
 {
@@ -293,8 +295,8 @@ jobs:
       build-identity-id: ${{ github.event_name == 'pull_request' && vars.DOPPLER_CF_PREVIEW_BUILD_IDENTITY_ID || vars.DOPPLER_CF_PRODUCTION_BUILD_IDENTITY_ID }}
 ```
 
-The `closed` type is what deletes the preview worker; without it previews
-accumulate in the preview account. A production-only caller drops the
+The `closed` type is what deletes the preview; without it previews accumulate
+on the `<project>-preview` Worker until Cloudflare drops the oldest. A production-only caller drops the
 `pull_request` trigger and passes its production identity. A monorepo runs
 one job per app with a matrix over `project` and `working-directory` (see
 `examples/cloudflare-monorepo/deploy.yml`).
@@ -321,7 +323,7 @@ reusable workflow sets it on the deploy job.
 
 | Name          | Required | Default | Description                                                          |
 | ------------- | -------- | ------- | -------------------------------------------------------------------- |
-| `project`     | yes      | —       | Doppler project holding the Worker-scoped production deploy config and the app's `prd` / `preview` configs. Also names the preview worker `<project>-pr-<number>`. |
+| `project`     | yes      | —       | Doppler project holding the Worker-scoped production deploy config and the app's `prd` / `preview` configs. Also names the preview Worker `<project>-preview`. |
 | `sync-secrets` | no      | `true`  | Whether the worker has runtime secrets to push. `false` skips the push step; without a build it also skips the config fetch. |
 | `build-command` | no     | —       | Fallback build command (e.g. `bun run build`) for an app whose `package.json` has no `build:cloudflare` script; ignored when the script exists. Runs in `working-directory` with the Doppler config as its environment. |
 | `working-directory` | no | `.`     | Directory holding the wrangler config, relative to the repository root. |
@@ -348,11 +350,11 @@ reusable workflow sets it on the deploy job.
    secrets but cannot create/delete Workers or change a route/custom-domain
    connection.
 2. In `webops-shared-prod` / `cloudflare-preview-deploy-configs`, store the
-   same three keys for the preview account. This token needs Workers-product
-   `Admin` because the workflow creates and deletes future, dynamically named
-   PR Workers. Give it no zone permissions. It is only ever read by the deploy
-   and delete jobs, which run no repository code; a separate preview account
-   adds isolation from a compromised deploy job but is not required.
+   same three keys for previews. The token has **Individual Workers Editor**
+   on the `<project>-preview` Workers only, so it cannot reach a production
+   Worker. That role creates, updates and deletes the previews of a Worker but
+   not the Worker itself: create `<project>-preview` once per project and add
+   it to the token before the first pull request. Give it no zone permissions.
 3. Keep each app's config in `<project>` / `prd` and `<project>` / `preview`
    (visibility Masked). With `sync-secrets` every value there is pushed to
    the worker; with a build every value is the build's environment.
