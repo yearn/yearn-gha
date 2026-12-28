@@ -12,7 +12,7 @@ on:
           Cloudflare with wrangler secret bulk before the deploy and, when the
           app has a build, exported as the build environment. Required when
           sync-secrets is true, and for every pull request, where it also
-          names the preview worker (<project>-pr-<number>).
+          names the preview Worker (<project>-preview).
         required: false
         default: ""
         type: string
@@ -59,13 +59,15 @@ env:
   # Pull requests deploy previews; any other trigger (push to the default
   # branch) deploys production.
   DEPLOY_ENV: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
-  # Previews and production share one Cloudflare account and token, the way
-  # vercel-deploy.yml shares deploy-configs. Pull request code runs on the
-  # runner and can read this token (see specs/doppler-cloudflare.md).
-  DEPLOY_CONFIG: cloudflare-deploy-configs
+  # Pull request code runs on this runner and can read the token, so a pull
+  # request gets the preview token: Individual Workers Editor on the
+  # <project>-preview Workers and nothing else.
+  DEPLOY_CONFIG: ${{ github.event_name == 'pull_request' && 'cloudflare-preview-deploy-configs' || 'cloudflare-deploy-configs' }}
   SECRETS_CONFIG: ${{ github.event_name == 'pull_request' && 'preview' || 'prd' }}
-  # One worker per pull request, redeployed on every push to it.
-  PREVIEW_NAME: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', inputs.project, github.event.pull_request.number) || '' }}
+  # Every pull request is one Worker Preview, pr-<number>, of the
+  # <project>-preview Worker: redeployed on every push, deleted on close.
+  PREVIEW_WORKER: ${{ github.event_name == 'pull_request' && format('{0}-preview', inputs.project) || '' }}
+  PREVIEW_NAME: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || '' }}
 
 jobs:
   deploy:
@@ -85,7 +87,7 @@ jobs:
       contents: read
       id-token: write
     outputs:
-      deployment-url: ${{ steps.deploy.outputs.deployment-url }}
+      deployment-url: ${{ steps.preview.outputs.deployment-url || steps.deploy.outputs.deployment-url }}
     steps:
       # Fork PRs never receive an OIDC token; fail explicitly instead of
       # letting the Doppler login error obscure the cause.
@@ -125,8 +127,8 @@ jobs:
       - name: Validate preview worker name
         if: env.DEPLOY_ENV == 'preview'
         run: |
-          if [[ ! "$PREVIEW_NAME" =~ ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$ ]]; then
-            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; it names the preview worker <project>-pr-<number>" >&2
+          if [[ ! "$PREVIEW_NAME-$PREVIEW_WORKER" =~ ^pr-[0-9]+-[a-z0-9][a-z0-9-]*-preview$ || ${#PREVIEW_NAME}+${#PREVIEW_WORKER} -gt 62 ]]; then
+            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; its preview is served at pr-<number>-<project>-preview, at most 63 characters" >&2
             exit 1
           fi
 
@@ -288,10 +290,8 @@ jobs:
             fi
           done
 
-      # A preview pushes to its own worker. --env is left out on purpose:
-      # wrangler's secret commands append the environment to --name
-      # (<name>-preview), while `wrangler deploy --env preview --name <name>`
-      # deploys to <name>.
+      # Production secrets go up before the deploy. A preview's go up with it,
+      # from a file that lives only for this job.
       - name: Push worker runtime secrets to Cloudflare
         if: inputs.sync-secrets
         working-directory: ${{ inputs.working-directory }}
@@ -300,6 +300,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
           WORKER_SECRETS: ${{ toJSON(steps.app-config.outputs) }}
           PROJECT: ${{ inputs.project }}
+          SECRETS_FILE: ${{ runner.temp }}/worker-secrets.json
         run: |
           set -euo pipefail
           secrets=$(jq -c 'del(.DOPPLER_PROJECT, .DOPPLER_CONFIG, .DOPPLER_ENVIRONMENT)' <<<"$WORKER_SECRETS")
@@ -307,41 +308,77 @@ jobs:
             echo "::error::no worker secrets resolved from Doppler project ${PROJECT} config ${SECRETS_CONFIG}" >&2
             exit 1
           fi
-          name_args=()
-          if [[ -n "$PREVIEW_NAME" ]]; then
-            name_args=(--name "$PREVIEW_NAME")
+          if [[ "$DEPLOY_ENV" == preview ]]; then
+            umask 077
+            printf '%s' "$secrets" > "$SECRETS_FILE"
+          else
+            printf '%s' "$secrets" | bun run wrangler secret bulk
           fi
-          printf '%s' "$secrets" | bun run wrangler secret bulk ${name_args[@]+"${name_args[@]}"}
 
-      # packageManager is explicit: wrangler-action otherwise detects it from
-      # the lockfile in workingDirectory, falls back to npm when there is none
-      # (a workspace package), and would then probe and install with npm
-      # instead of the bun probe above. A preview deploys the wrangler
-      # config's `preview` environment under the per-pull-request name.
-      - name: Refuse preview crons and routes
+      # `wrangler preview` reads a `previews` block, so the wrangler config's
+      # `preview` environment is written out as one.
+      - name: Deploy preview to Cloudflare Workers
+        id: preview
         if: env.DEPLOY_ENV == 'preview'
         working-directory: ${{ inputs.working-directory }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
+          SECRETS_FILE: ${{ runner.temp }}/worker-secrets.json
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-output.json
         run: |
           set -euo pipefail
           node -e '
-            const { unstable_readConfig } = require(require.resolve("wrangler", { paths: [process.cwd()] }))
-            const c = unstable_readConfig({ env: "preview" })
+            const path = require("path")
+            const pkg = path.dirname(require.resolve("wrangler/package.json", { paths: [process.cwd()] }))
+            const c = require(pkg).unstable_readConfig({ env: "preview" })
             const routes = [...(c.routes || []), ...(c.route ? [c.route] : [])]
             const crons = (c.triggers && c.triggers.crons) || []
             if (routes.length || crons.length) {
               console.error("::error::the wrangler preview environment must have no routes and no crons; set env.preview.routes and env.preview.triggers.crons to []")
               process.exit(1)
-            }'
+            }
+            const prune = (v) => {
+              if (Array.isArray(v)) return v.length ? v : undefined
+              if (v === null || typeof v !== "object") return v ?? undefined
+              const kept = Object.entries(v).map(([k, x]) => [k, prune(x)]).filter(([, x]) => x !== undefined)
+              return kept.length ? Object.fromEntries(kept) : undefined
+            }
+            const allowed = Object.keys(require(`${pkg}/config-schema.json`).definitions.PreviewsConfig.properties)
+            const { queues, ...rest } = c
+            const settings = { ...rest, queues: { producers: queues && queues.producers } }
+            const previews = Object.fromEntries(allowed.map((k) => [k, prune(settings[k])]).filter(([, v]) => v !== undefined))
+            const { main, no_bundle, alias, tsconfig, minify, compatibility_date, compatibility_flags, migrations, rules, assets } = c
+            require("fs").writeFileSync("wrangler.preview.json", JSON.stringify({
+              name: process.env.PREVIEW_WORKER, workers_dev: true,
+              main, no_bundle, alias, tsconfig, minify, compatibility_date, compatibility_flags, migrations, rules, assets, previews,
+            }))'
+          args=(preview --config wrangler.preview.json --name "$PREVIEW_NAME" --ignore-base-config)
+          if [[ -f "$SECRETS_FILE" ]]; then
+            trap 'rm -f "$SECRETS_FILE"' EXIT
+            args+=(--secrets-file "$SECRETS_FILE")
+          fi
+          if ! bun run wrangler "${args[@]}"; then
+            echo "::error::preview deploy failed; the ${PREVIEW_WORKER} Worker must exist and be granted to the preview token" >&2
+            exit 1
+          fi
+          url=$(jq -rs '[.[] | select(.type == "preview") | .preview_urls[]?] | first // empty' "$WRANGLER_OUTPUT_FILE_PATH")
+          echo "deployment-url=${url}" >> "$GITHUB_OUTPUT"
 
+      # packageManager is explicit: wrangler-action otherwise detects it from
+      # the lockfile in workingDirectory, falls back to npm when there is none
+      # (a workspace package), and would then probe and install with npm
+      # instead of the bun probe above.
       - name: Deploy to Cloudflare Workers
         id: deploy
+        if: env.DEPLOY_ENV == 'production'
         uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0 # v4.0.0
         with:
           apiToken: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: ${{ inputs.working-directory }}
           packageManager: bun
-          command: ${{ env.DEPLOY_ENV == 'preview' && format('deploy --env preview --name {0}', env.PREVIEW_NAME) || 'deploy' }}
+          command: deploy
 
   # Separate job so the token that can write to the pull request never shares
   # a runner with pull request code or the deploy credentials.
@@ -377,7 +414,7 @@ jobs:
             gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" -f body="$body" >/dev/null
           fi
 
-  # Closing the pull request removes its preview worker. No checkout and no
+  # Closing the pull request deletes its preview. No checkout and no
   # install: only the pinned fetch action, curl and jq hold the token.
   delete:
     name: Delete Cloudflare preview
@@ -394,8 +431,8 @@ jobs:
     steps:
       - name: Validate preview worker name
         run: |
-          if [[ ! "$PREVIEW_NAME" =~ ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$ ]]; then
-            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; it names the preview worker <project>-pr-<number>" >&2
+          if [[ ! "$PREVIEW_NAME-$PREVIEW_WORKER" =~ ^pr-[0-9]+-[a-z0-9][a-z0-9-]*-preview$ || ${#PREVIEW_NAME}+${#PREVIEW_WORKER} -gt 62 ]]; then
+            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; its preview is served at pr-<number>-<project>-preview, at most 63 characters" >&2
             exit 1
           fi
 
@@ -409,7 +446,7 @@ jobs:
           doppler-config: ${{ env.DEPLOY_CONFIG }}
           inject-env-vars: false
 
-      - name: Delete preview worker
+      - name: Delete preview
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
@@ -423,9 +460,9 @@ jobs:
           done
           status=$(curl -sS -o "${RUNNER_TEMP}/delete.json" -w '%{http_code}' -X DELETE \
             -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${PREVIEW_NAME}?force=true")
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${PREVIEW_WORKER}/previews/${PREVIEW_NAME}")
           case "$status" in
-            200) echo "deleted ${PREVIEW_NAME}" ;;
+            200) echo "deleted ${PREVIEW_NAME} of ${PREVIEW_WORKER}" ;;
             404) echo "${PREVIEW_NAME} does not exist, nothing to delete" ;;
             *)
               echo "::error::deleting ${PREVIEW_NAME} returned HTTP ${status}: $(jq -c '.errors' "${RUNNER_TEMP}/delete.json" 2>/dev/null || true)" >&2

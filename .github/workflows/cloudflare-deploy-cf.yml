@@ -7,8 +7,8 @@ on:
         description: >-
           Doppler project for this worker. Its cloudflare-deploy-configs
           config holds the production token scoped to this Worker only; prd
-          and preview hold the matching app config. It also names preview
-          workers (<project>-pr-<number>).
+          and preview hold the matching app config. It also names the preview
+          Worker <project>-preview.
         required: true
         type: string
       sync-secrets:
@@ -61,18 +61,21 @@ on:
         value: ${{ jobs.deploy.outputs.deployment-url }}
 
 env:
-  # Only previews use a shared deploy credential. It is Workers-product Admin,
-  # because dynamic <project>-pr-<number> workers cannot be scoped before
-  # they exist. Production credentials live in <project>/cloudflare-deploy-configs
-  # and carry Individual Workers Editor for that one existing worker.
+  # Only previews use a shared deploy credential. It is Individual Workers
+  # Editor on the <project>-preview Workers and nothing else, so it cannot
+  # reach a production Worker or create or delete any Worker. Production
+  # credentials live in <project>/cloudflare-deploy-configs and carry the same
+  # role for that one existing worker.
   SHARED_PROJECT: webops-shared-prod
   # Pull requests deploy previews; any other trigger (push to the default
   # branch) deploys production.
   DEPLOY_ENV: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
   DEPLOY_CONFIG: ${{ github.event_name == 'pull_request' && 'cloudflare-preview-deploy-configs' || 'cloudflare-deploy-configs' }}
   SECRETS_CONFIG: ${{ github.event_name == 'pull_request' && 'preview' || 'prd' }}
-  # One worker per pull request, redeployed on every push to it.
-  PREVIEW_NAME: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', inputs.project, github.event.pull_request.number) || '' }}
+  # Every pull request is one Worker Preview, pr-<number>, of the
+  # <project>-preview Worker: redeployed on every push, deleted on close.
+  PREVIEW_WORKER: ${{ github.event_name == 'pull_request' && format('{0}-preview', inputs.project) || '' }}
+  PREVIEW_NAME: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || '' }}
   # The deploy job installs this cf itself; the repository's lockfile never
   # chooses the binary that holds the Cloudflare token.
   CF_VERSION: "1.1.0"
@@ -123,8 +126,8 @@ jobs:
       - name: Validate preview worker name
         if: env.DEPLOY_ENV == 'preview'
         run: |
-          if [[ ! "$PREVIEW_NAME" =~ ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$ ]]; then
-            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; it names the preview worker <project>-pr-<number>" >&2
+          if [[ ! "$PREVIEW_NAME-$PREVIEW_WORKER" =~ ^pr-[0-9]+-[a-z0-9][a-z0-9-]*-preview$ || ${#PREVIEW_NAME}+${#PREVIEW_WORKER} -gt 62 ]]; then
+            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; its preview is served at pr-<number>-<project>-preview, at most 63 characters" >&2
             exit 1
           fi
 
@@ -362,8 +365,9 @@ jobs:
           npm install --prefix "$PREFIX" --no-save --no-audit --no-fund --ignore-scripts "cf@${CF_VERSION}"
           echo "$PREFIX/node_modules/.bin" >> "$GITHUB_PATH"
 
-      # Deploys only the default Worker of the Build Output. A preview gets its
-      # own name, the default branch's bindings, and no triggers or domains:
+      # Deploys only the default Worker of the Build Output. A preview goes to
+      # the <project>-preview Worker, with the default branch's bindings and no
+      # triggers or domains:
       # previews share production's data, so they must not run crons or take
       # routes.
       - name: Assemble deployment
@@ -377,10 +381,14 @@ jobs:
             exit 1
           fi
           if [[ "$DEPLOY_ENV" == preview ]]; then
-            jq --arg name "$PREVIEW_NAME" --slurpfile base "$DEFAULT_BRANCH_CONFIG" \
+            jq --arg name "$PREVIEW_WORKER" --slurpfile base "$DEFAULT_BRANCH_CONFIG" \
               '.name = $name | .env = $base[0].env | .triggers = [] | .workersDev = true | del(.domains)' \
               "$WORKER_CONFIG" > "$WORKER_CONFIG.tmp"
             mv "$WORKER_CONFIG.tmp" "$WORKER_CONFIG"
+            # cf previews deploy only accepts Build Output marked as a preview.
+            output=$(dirname "$WORKER_CONFIG")/../../config.json
+            jq '.buildContext = {mode: "preview"} + (.buildContext // {}) + {isPreview: true}' "$output" > "$output.tmp"
+            mv "$output.tmp" "$output"
           fi
           jq -c '{name, bindings: (.env // {} | keys), triggers: (.triggers // [] | length)}' "$WORKER_CONFIG"
 
@@ -423,8 +431,8 @@ jobs:
           fi
           echo "open=$([[ "$state" == open ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-      # The secrets go up with the Worker version, which also creates a new
-      # preview worker. The file lives only for this job.
+      # The secrets go up with the Worker version. The file lives only for this
+      # job.
       - name: Write worker runtime secrets
         id: secrets
         if: inputs.sync-secrets && steps.pr.outputs.open == 'true'
@@ -462,14 +470,18 @@ jobs:
               exit 1
             fi
           done
-          args=(deploy --prebuilt --no-provision --force)
+          if [[ "$DEPLOY_ENV" == preview ]]; then
+            args=(previews deploy --prebuilt --preview-name "$PREVIEW_NAME")
+          else
+            args=(deploy --prebuilt --no-provision --force)
+          fi
           if [[ -n "$SECRETS_FILE" ]]; then
             args+=(--secrets-file "$SECRETS_FILE")
           fi
           for attempt in 1 2 3 4; do
             if cf "${args[@]}" 2>&1 | tee "$LOG"; then
               rm -f "$SECRETS_FILE"
-              url=$(grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' "$LOG" | head -n1 || true)
+              url=$(grep -oE "https://${PREVIEW_NAME}[A-Za-z0-9.-]+\.workers\.dev" "$LOG" | head -n1 || true)
               echo "deployment-url=${url}" >> "$GITHUB_OUTPUT"
               mkdir -p "$RUNNER_TEMP/preview-url"
               printf '%s' "$url" > "$RUNNER_TEMP/preview-url/url"
@@ -481,6 +493,9 @@ jobs:
             fi
           done
           rm -f "$SECRETS_FILE"
+          if [[ "$DEPLOY_ENV" == preview ]]; then
+            echo "::error::preview deploy failed; the ${PREVIEW_WORKER} Worker must exist and be granted to the preview token" >&2
+          fi
           exit 1
 
       # GitHub drops a job output that contains any masked value, and Doppler
@@ -539,7 +554,7 @@ jobs:
             gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" -f body="$body" >/dev/null
           fi
 
-  # Closing the pull request removes its preview worker. No checkout and no
+  # Closing the pull request deletes its preview. No checkout and no
   # install: only the pinned fetch action, curl and jq hold the token.
   delete:
     name: Delete Cloudflare preview
@@ -557,8 +572,8 @@ jobs:
     steps:
       - name: Validate preview worker name
         run: |
-          if [[ ! "$PREVIEW_NAME" =~ ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$ ]]; then
-            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; it names the preview worker <project>-pr-<number>" >&2
+          if [[ ! "$PREVIEW_NAME-$PREVIEW_WORKER" =~ ^pr-[0-9]+-[a-z0-9][a-z0-9-]*-preview$ || ${#PREVIEW_NAME}+${#PREVIEW_WORKER} -gt 62 ]]; then
+            echo "::error::pull request deploys need a project input of lowercase letters, digits and dashes; its preview is served at pr-<number>-<project>-preview, at most 63 characters" >&2
             exit 1
           fi
 
@@ -572,7 +587,7 @@ jobs:
           doppler-config: ${{ env.DEPLOY_CONFIG }}
           inject-env-vars: false
 
-      - name: Delete preview worker
+      - name: Delete preview
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.doppler.outputs.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ steps.doppler.outputs.CLOUDFLARE_ACCOUNT_ID }}
@@ -586,9 +601,9 @@ jobs:
           done
           status=$(curl -sS -o "${RUNNER_TEMP}/delete.json" -w '%{http_code}' -X DELETE \
             -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${PREVIEW_NAME}?force=true")
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${PREVIEW_WORKER}/previews/${PREVIEW_NAME}")
           case "$status" in
-            200) echo "deleted ${PREVIEW_NAME}" ;;
+            200) echo "deleted ${PREVIEW_NAME} of ${PREVIEW_WORKER}" ;;
             404) echo "${PREVIEW_NAME} does not exist, nothing to delete" ;;
             *)
               echo "::error::deleting ${PREVIEW_NAME} returned HTTP ${status}: $(jq -c '.errors' "${RUNNER_TEMP}/delete.json" 2>/dev/null || true)" >&2
