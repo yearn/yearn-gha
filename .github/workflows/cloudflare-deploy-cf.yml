@@ -335,6 +335,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: read
     outputs:
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
     steps:
@@ -424,7 +425,7 @@ jobs:
           set -euo pipefail
           state=open
           if [[ "$DEPLOY_ENV" == preview ]]; then
-            state=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state 2>/dev/null || echo open)
+            state=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)
           fi
           if [[ "$state" != open ]]; then
             echo "pull request #${PR_NUMBER} is closed; not recreating ${PREVIEW_NAME}"
